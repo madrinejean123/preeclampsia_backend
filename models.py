@@ -9,6 +9,19 @@ def _utcnow():
     return datetime.now(timezone.utc)
 
 
+class User(db.Model):
+    __tablename__ = "users"
+
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(120), nullable=False)
+    email = db.Column(db.String(190), nullable=False, unique=True)
+    password_hash = db.Column(db.String(255), nullable=False)
+    created_at = db.Column(db.DateTime, default=_utcnow, nullable=False)
+
+    def to_dict(self):
+        return {"id": self.id, "name": self.name, "email": self.email}
+
+
 class Patient(db.Model):
     __tablename__ = "patients"
 
@@ -28,8 +41,8 @@ class Patient(db.Model):
         "ClinicalNote", backref="patient", cascade="all, delete-orphan", order_by="ClinicalNote.created_at.desc()"
     )
 
-    def to_dict(self):
-        return {
+    def to_dict(self, include_latest=False):
+        data = {
             "id": self.id,
             "name": self.name,
             "age": self.age,
@@ -39,6 +52,10 @@ class Patient(db.Model):
             "para": self.para,
             "created_at": self.created_at.isoformat(),
         }
+        if include_latest:
+            latest = self.assessments[-1] if self.assessments else None
+            data["latest_assessment"] = latest.to_dict() if latest else None
+        return data
 
 
 class Assessment(db.Model):
@@ -47,6 +64,7 @@ class Assessment(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     patient_id = db.Column(db.Integer, db.ForeignKey("patients.id"), nullable=False)
     created_at = db.Column(db.DateTime, default=_utcnow, nullable=False)
+    gestational_week = db.Column(db.Integer)
 
     # Model inputs — same fields api.py sends into predict().
     maternal_age = db.Column(db.Float, nullable=False)
@@ -79,6 +97,7 @@ class Assessment(db.Model):
             "id": self.id,
             "patient_id": self.patient_id,
             "created_at": self.created_at.isoformat(),
+            "gestational_week": self.gestational_week,
             "maternal_age": self.maternal_age,
             "bmi": self.bmi,
             "systolic_bp": self.systolic_bp,

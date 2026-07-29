@@ -1,20 +1,23 @@
 """
 HTTP wrapper around the existing screening model (best_model.pkl / scaler.pkl / pca.pkl),
-plus persistence for patients, assessments, and clinical notes.
+plus persistence for users, patients, assessments, and clinical notes.
 
 The prediction logic below is unchanged from app.py's predict() function so the Flutter
-app gets identical results to the Streamlit tool — only the request/response shape and
-the database layer are new.
+app gets identical results to the Streamlit tool — only the request/response shape, auth,
+and the database layer are new.
 """
+import functools
 import os
 import pickle
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 
+import jwt
 import pandas as pd
-from flask import Flask, jsonify, request
+from flask import Flask, g, jsonify, request
 from flask_cors import CORS
+from werkzeug.security import check_password_hash, generate_password_hash
 
-from models import Assessment, ClinicalNote, Patient, db
+from models import Assessment, ClinicalNote, Patient, User, db
 
 model = pickle.load(open('best_model.pkl', 'rb'))
 scaler = pickle.load(open('scaler.pkl', 'rb'))
@@ -33,6 +36,10 @@ db.init_app(app)
 
 with app.app_context():
     db.create_all()
+
+# In production, set SECRET_KEY as a real env var on the host — this fallback is dev-only.
+SECRET_KEY = os.environ.get('SECRET_KEY', 'dev-secret-change-me')
+TOKEN_TTL = timedelta(days=30)
 
 SCALED_COLS = [
     'maternal_age', 'bmi', 'systolic_bp', 'diastolic_bp', 'dietary_quality',
@@ -96,12 +103,70 @@ def categorize(probability):
     return 'high'
 
 
+def _issue_token(user_id):
+    payload = {'sub': str(user_id), 'exp': datetime.now(timezone.utc) + TOKEN_TTL}
+    return jwt.encode(payload, SECRET_KEY, algorithm='HS256')
+
+
+def login_required(view):
+    @functools.wraps(view)
+    def wrapped(*args, **kwargs):
+        header = request.headers.get('Authorization', '')
+        if not header.startswith('Bearer '):
+            return jsonify({'error': 'Missing or invalid Authorization header'}), 401
+        token = header.removeprefix('Bearer ').strip()
+        try:
+            payload = jwt.decode(token, SECRET_KEY, algorithms=['HS256'])
+        except jwt.ExpiredSignatureError:
+            return jsonify({'error': 'Token expired'}), 401
+        except jwt.InvalidTokenError:
+            return jsonify({'error': 'Invalid token'}), 401
+        g.user_id = int(payload['sub'])
+        return view(*args, **kwargs)
+    return wrapped
+
+
 @app.route('/health', methods=['GET'])
 def health():
     return jsonify({'status': 'ok'})
 
 
+@app.route('/auth/register', methods=['POST'])
+def register():
+    payload = request.get_json(force=True, silent=True) or {}
+    missing = [f for f in ('name', 'email', 'password') if not payload.get(f)]
+    if missing:
+        return jsonify({'error': f'Missing fields: {", ".join(missing)}'}), 400
+
+    if User.query.filter_by(email=payload['email']).first() is not None:
+        return jsonify({'error': 'An account with that email already exists'}), 409
+
+    user = User(
+        name=payload['name'],
+        email=payload['email'],
+        password_hash=generate_password_hash(payload['password']),
+    )
+    db.session.add(user)
+    db.session.commit()
+    return jsonify({'token': _issue_token(user.id), 'user': user.to_dict()}), 201
+
+
+@app.route('/auth/login', methods=['POST'])
+def login():
+    payload = request.get_json(force=True, silent=True) or {}
+    missing = [f for f in ('email', 'password') if not payload.get(f)]
+    if missing:
+        return jsonify({'error': f'Missing fields: {", ".join(missing)}'}), 400
+
+    user = User.query.filter_by(email=payload['email']).first()
+    if user is None or not check_password_hash(user.password_hash, payload['password']):
+        return jsonify({'error': 'Invalid email or password'}), 401
+
+    return jsonify({'token': _issue_token(user.id), 'user': user.to_dict()})
+
+
 @app.route('/predict', methods=['POST'])
+@login_required
 def predict_route():
     payload = request.get_json(force=True, silent=True) or {}
     missing = [f for f in REQUIRED_FIELDS if f not in payload]
@@ -120,6 +185,7 @@ def predict_route():
 
         assessment = Assessment(
             patient_id=patient_id,
+            gestational_week=payload.get('gestational_week'),
             maternal_age=payload['maternal_age'],
             bmi=payload['bmi'],
             systolic_bp=payload['systolic_bp'],
@@ -142,6 +208,9 @@ def predict_route():
             category=category,
         )
         db.session.add(assessment)
+        # Keep the patient's headline gestational week in sync with their latest visit.
+        if payload.get('gestational_week') is not None:
+            patient.gestational_week = payload['gestational_week']
         db.session.commit()
         response['assessment'] = assessment.to_dict()
 
@@ -149,12 +218,14 @@ def predict_route():
 
 
 @app.route('/patients', methods=['GET'])
+@login_required
 def list_patients():
     patients = Patient.query.order_by(Patient.created_at.desc()).all()
-    return jsonify([p.to_dict() for p in patients])
+    return jsonify([p.to_dict(include_latest=True) for p in patients])
 
 
 @app.route('/patients', methods=['POST'])
+@login_required
 def create_patient():
     payload = request.get_json(force=True, silent=True) or {}
     if not payload.get('name'):
@@ -175,6 +246,7 @@ def create_patient():
 
 
 @app.route('/patients/<int:patient_id>', methods=['GET'])
+@login_required
 def get_patient(patient_id):
     patient = db.session.get(Patient, patient_id)
     if patient is None:
@@ -187,6 +259,7 @@ def get_patient(patient_id):
 
 
 @app.route('/patients/<int:patient_id>/notes', methods=['POST'])
+@login_required
 def add_note(patient_id):
     patient = db.session.get(Patient, patient_id)
     if patient is None:
@@ -201,6 +274,28 @@ def add_note(patient_id):
     db.session.add(note)
     db.session.commit()
     return jsonify(note.to_dict()), 201
+
+
+@app.route('/stats', methods=['GET'])
+@login_required
+def stats():
+    patients = Patient.query.all()
+    active_patients = len(patients)
+
+    week_ago = datetime.now(timezone.utc) - timedelta(days=7)
+    assessments_this_week = Assessment.query.filter(Assessment.created_at >= week_ago).count()
+
+    distribution = {'low': 0, 'moderate': 0, 'high': 0}
+    for p in patients:
+        if p.assessments:
+            distribution[p.assessments[-1].category] += 1
+
+    return jsonify({
+        'active_patients': active_patients,
+        'assessments_this_week': assessments_this_week,
+        'high_risk_count': distribution['high'],
+        'risk_distribution': distribution,
+    })
 
 
 if __name__ == '__main__':
