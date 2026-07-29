@@ -1,15 +1,20 @@
 """
-HTTP wrapper around the existing screening model (best_model.pkl / scaler.pkl / pca.pkl).
+HTTP wrapper around the existing screening model (best_model.pkl / scaler.pkl / pca.pkl),
+plus persistence for patients, assessments, and clinical notes.
 
-This does not change the model or its preprocessing in any way — the request payload,
-feature engineering, and PCA/predict_proba call below are copied verbatim from app.py's
-predict() function so the Flutter app gets identical results to the Streamlit tool.
+The prediction logic below is unchanged from app.py's predict() function so the Flutter
+app gets identical results to the Streamlit tool — only the request/response shape and
+the database layer are new.
 """
+import os
 import pickle
+from datetime import date
 
 import pandas as pd
 from flask import Flask, jsonify, request
 from flask_cors import CORS
+
+from models import Assessment, ClinicalNote, Patient, db
 
 model = pickle.load(open('best_model.pkl', 'rb'))
 scaler = pickle.load(open('scaler.pkl', 'rb'))
@@ -17,6 +22,17 @@ pca = pickle.load(open('pca.pkl', 'rb'))
 
 app = Flask(__name__)
 CORS(app)
+
+db_url = os.environ.get('DATABASE_URL', 'sqlite:///local.db')
+# Render/Heroku-style Postgres URLs use the old "postgres://" scheme; SQLAlchemy needs "postgresql://".
+if db_url.startswith('postgres://'):
+    db_url = db_url.replace('postgres://', 'postgresql://', 1)
+app.config['SQLALCHEMY_DATABASE_URI'] = db_url
+app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+db.init_app(app)
+
+with app.app_context():
+    db.create_all()
 
 SCALED_COLS = [
     'maternal_age', 'bmi', 'systolic_bp', 'diastolic_bp', 'dietary_quality',
@@ -93,7 +109,98 @@ def predict_route():
         return jsonify({'error': f'Missing fields: {", ".join(missing)}'}), 400
 
     probability = predict(payload)
-    return jsonify({'probability': probability, 'category': categorize(probability)})
+    category = categorize(probability)
+    response = {'probability': probability, 'category': category}
+
+    patient_id = payload.get('patient_id')
+    if patient_id is not None:
+        patient = db.session.get(Patient, patient_id)
+        if patient is None:
+            return jsonify({'error': f'No patient with id {patient_id}'}), 404
+
+        assessment = Assessment(
+            patient_id=patient_id,
+            maternal_age=payload['maternal_age'],
+            bmi=payload['bmi'],
+            systolic_bp=payload['systolic_bp'],
+            diastolic_bp=payload['diastolic_bp'],
+            previous_preeclampsia=bool(payload.get('previous_preeclampsia', False)),
+            gestational_diabetes=bool(payload.get('gestational_diabetes', False)),
+            chronic_hypertension=bool(payload.get('chronic_hypertension', False)),
+            family_history=bool(payload.get('family_history', False)),
+            smoking=bool(payload.get('smoking', False)),
+            alcohol=bool(payload.get('alcohol', False)),
+            physical_activity=bool(payload.get('physical_activity', False)),
+            employment_status=bool(payload.get('employment_status', False)),
+            hemoglobin_level=payload['hemoglobin_level'],
+            platelet_count=payload['platelet_count'],
+            creatinine_level=payload['creatinine_level'],
+            protein_urine=payload.get('protein_urine'),
+            oedema=payload.get('oedema'),
+            danger_signs=payload.get('danger_signs'),
+            probability=probability,
+            category=category,
+        )
+        db.session.add(assessment)
+        db.session.commit()
+        response['assessment'] = assessment.to_dict()
+
+    return jsonify(response)
+
+
+@app.route('/patients', methods=['GET'])
+def list_patients():
+    patients = Patient.query.order_by(Patient.created_at.desc()).all()
+    return jsonify([p.to_dict() for p in patients])
+
+
+@app.route('/patients', methods=['POST'])
+def create_patient():
+    payload = request.get_json(force=True, silent=True) or {}
+    if not payload.get('name'):
+        return jsonify({'error': 'Missing field: name'}), 400
+
+    edd_raw = payload.get('edd')
+    patient = Patient(
+        name=payload['name'],
+        age=payload.get('age'),
+        gestational_week=payload.get('gestational_week'),
+        edd=date.fromisoformat(edd_raw) if edd_raw else None,
+        gravida=payload.get('gravida'),
+        para=payload.get('para'),
+    )
+    db.session.add(patient)
+    db.session.commit()
+    return jsonify(patient.to_dict()), 201
+
+
+@app.route('/patients/<int:patient_id>', methods=['GET'])
+def get_patient(patient_id):
+    patient = db.session.get(Patient, patient_id)
+    if patient is None:
+        return jsonify({'error': f'No patient with id {patient_id}'}), 404
+
+    data = patient.to_dict()
+    data['assessments'] = [a.to_dict() for a in patient.assessments]
+    data['notes'] = [n.to_dict() for n in patient.notes]
+    return jsonify(data)
+
+
+@app.route('/patients/<int:patient_id>/notes', methods=['POST'])
+def add_note(patient_id):
+    patient = db.session.get(Patient, patient_id)
+    if patient is None:
+        return jsonify({'error': f'No patient with id {patient_id}'}), 404
+
+    payload = request.get_json(force=True, silent=True) or {}
+    missing = [f for f in ('author', 'text') if f not in payload]
+    if missing:
+        return jsonify({'error': f'Missing fields: {", ".join(missing)}'}), 400
+
+    note = ClinicalNote(patient_id=patient_id, author=payload['author'], text=payload['text'])
+    db.session.add(note)
+    db.session.commit()
+    return jsonify(note.to_dict()), 201
 
 
 if __name__ == '__main__':
