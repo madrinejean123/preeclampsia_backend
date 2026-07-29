@@ -281,8 +281,10 @@ def add_note(patient_id):
 def stats():
     patients = Patient.query.all()
     active_patients = len(patients)
+    total_assessments = Assessment.query.count()
 
-    week_ago = datetime.now(timezone.utc) - timedelta(days=7)
+    now = datetime.now(timezone.utc)
+    week_ago = now - timedelta(days=7)
     assessments_this_week = Assessment.query.filter(Assessment.created_at >= week_ago).count()
 
     distribution = {'low': 0, 'moderate': 0, 'high': 0}
@@ -290,11 +292,26 @@ def stats():
         if p.assessments:
             distribution[p.assessments[-1].category] += 1
 
+    # Bucket every assessment from the last 8 weeks by week-of, oldest first.
+    weekly = [{'low': 0, 'moderate': 0, 'high': 0} for _ in range(8)]
+    horizon_start = now - timedelta(weeks=8)
+    recent = Assessment.query.filter(Assessment.created_at >= horizon_start).all()
+    for a in recent:
+        created = a.created_at
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        weeks_ago = int((now - created).days // 7)
+        bucket = 7 - weeks_ago
+        if 0 <= bucket < 8:
+            weekly[bucket][a.category] += 1
+
     return jsonify({
         'active_patients': active_patients,
+        'total_assessments': total_assessments,
         'assessments_this_week': assessments_this_week,
         'high_risk_count': distribution['high'],
         'risk_distribution': distribution,
+        'weekly_assessments': weekly,
     })
 
 
