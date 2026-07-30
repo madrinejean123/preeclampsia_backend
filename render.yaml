@@ -1,9 +1,3 @@
-databases:
-  - name: preeclampsia-db
-    plan: free
-    databaseName: preeclampsia
-    user: preeclampsia
-
 services:
   - type: web
     name: preeclampsia-backend
@@ -13,9 +7,7 @@ services:
     startCommand: gunicorn api:app
     envVars:
       - key: DATABASE_URL
-        fromDatabase:
-          name: preeclampsia-db
-          property: connectionString
+        sync: false
       - key: SECRET_KEY
         generateValue: true
       - key: PYTHON_VERSION
