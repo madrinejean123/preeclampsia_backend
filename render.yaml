@@ -1,0 +1,22 @@
+databases:
+  - name: preeclampsia-db
+    plan: free
+    databaseName: preeclampsia
+    user: preeclampsia
+
+services:
+  - type: web
+    name: preeclampsia-backend
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn api:app
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: preeclampsia-db
+          property: connectionString
+      - key: SECRET_KEY
+        generateValue: true
+      - key: PYTHON_VERSION
+        value: 3.11.9
