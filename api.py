@@ -41,6 +41,8 @@ with app.app_context():
 SECRET_KEY = os.environ.get('SECRET_KEY', 'dev-secret-change-me')
 TOKEN_TTL = timedelta(days=30)
 
+STAFF_ROLES = ('admin', 'clinician')
+
 SCALED_COLS = [
     'maternal_age', 'bmi', 'systolic_bp', 'diastolic_bp', 'dietary_quality',
     'education_level', 'number_of_prenatal_visits', 'hemoglobin_level',
@@ -51,6 +53,12 @@ REQUIRED_FIELDS = [
     'maternal_age', 'bmi', 'systolic_bp', 'diastolic_bp',
     'hemoglobin_level', 'platelet_count', 'creatinine_level',
 ]
+
+PATIENT_STATUS_MESSAGES = {
+    'low': 'Your latest check-in shows a pattern consistent with a normal pregnancy. Keep up with your regular antenatal visits.',
+    'moderate': 'Your care team is watching some changes in your recent check-ins a bit more closely. Please attend your next scheduled visit.',
+    'high': 'Your care team would like to see you soon for a closer review. Please contact the clinic to arrange your next visit as soon as possible.',
+}
 
 
 def predict(payload):
@@ -121,9 +129,29 @@ def login_required(view):
             return jsonify({'error': 'Token expired'}), 401
         except jwt.InvalidTokenError:
             return jsonify({'error': 'Invalid token'}), 401
-        g.user_id = int(payload['sub'])
+
+        user = db.session.get(User, int(payload['sub']))
+        if user is None:
+            return jsonify({'error': 'Invalid token'}), 401
+        g.user = user
         return view(*args, **kwargs)
     return wrapped
+
+
+def roles_required(*roles):
+    def decorator(view):
+        @functools.wraps(view)
+        @login_required
+        def wrapped(*args, **kwargs):
+            if g.user.role not in roles:
+                return jsonify({'error': 'Not permitted for this account type'}), 403
+            return view(*args, **kwargs)
+        return wrapped
+    return decorator
+
+
+staff_required = roles_required(*STAFF_ROLES)
+admin_required = roles_required('admin')
 
 
 @app.route('/health', methods=['GET'])
@@ -141,10 +169,13 @@ def register():
     if User.query.filter_by(email=payload['email']).first() is not None:
         return jsonify({'error': 'An account with that email already exists'}), 409
 
+    # Public self-registration only ever creates clinician accounts — admin and
+    # patient accounts are created deliberately (by an admin), never self-served.
     user = User(
         name=payload['name'],
         email=payload['email'],
         password_hash=generate_password_hash(payload['password']),
+        role='clinician',
     )
     db.session.add(user)
     db.session.commit()
@@ -165,8 +196,40 @@ def login():
     return jsonify({'token': _issue_token(user.id), 'user': user.to_dict()})
 
 
-@app.route('/predict', methods=['POST'])
+@app.route('/me', methods=['GET'])
 @login_required
+def me():
+    response = {'user': g.user.to_dict()}
+
+    if g.user.role == 'patient':
+        patient = db.session.get(Patient, g.user.patient_id) if g.user.patient_id else None
+        if patient is None:
+            response['patient'] = None
+        else:
+            latest = patient.assessments[-1] if patient.assessments else None
+            response['patient'] = {
+                'id': patient.id,
+                'name': patient.name,
+                'gestational_week': patient.gestational_week,
+                'edd': patient.edd.isoformat() if patient.edd else None,
+                'status_message': PATIENT_STATUS_MESSAGES[latest.category] if latest else
+                    'No check-ins recorded yet. Your care team will add these after your next visit.',
+                'vitals': [
+                    {
+                        'date': a.created_at.isoformat(),
+                        'gestational_week': a.gestational_week,
+                        'systolic_bp': a.systolic_bp,
+                        'diastolic_bp': a.diastolic_bp,
+                    }
+                    for a in patient.assessments
+                ],
+            }
+
+    return jsonify(response)
+
+
+@app.route('/predict', methods=['POST'])
+@staff_required
 def predict_route():
     payload = request.get_json(force=True, silent=True) or {}
     missing = [f for f in REQUIRED_FIELDS if f not in payload]
@@ -218,14 +281,14 @@ def predict_route():
 
 
 @app.route('/patients', methods=['GET'])
-@login_required
+@staff_required
 def list_patients():
     patients = Patient.query.order_by(Patient.created_at.desc()).all()
     return jsonify([p.to_dict(include_latest=True) for p in patients])
 
 
 @app.route('/patients', methods=['POST'])
-@login_required
+@staff_required
 def create_patient():
     payload = request.get_json(force=True, silent=True) or {}
     if not payload.get('name'):
@@ -246,7 +309,7 @@ def create_patient():
 
 
 @app.route('/patients/<int:patient_id>', methods=['GET'])
-@login_required
+@staff_required
 def get_patient(patient_id):
     patient = db.session.get(Patient, patient_id)
     if patient is None:
@@ -259,7 +322,7 @@ def get_patient(patient_id):
 
 
 @app.route('/patients/<int:patient_id>/notes', methods=['POST'])
-@login_required
+@staff_required
 def add_note(patient_id):
     patient = db.session.get(Patient, patient_id)
     if patient is None:
@@ -277,7 +340,7 @@ def add_note(patient_id):
 
 
 @app.route('/stats', methods=['GET'])
-@login_required
+@staff_required
 def stats():
     patients = Patient.query.all()
     active_patients = len(patients)
@@ -313,6 +376,83 @@ def stats():
         'risk_distribution': distribution,
         'weekly_assessments': weekly,
     })
+
+
+# ---- Admin-only ----
+
+@app.route('/admin/users', methods=['GET'])
+@admin_required
+def list_staff():
+    users = User.query.filter(User.role.in_(STAFF_ROLES)).order_by(User.created_at.desc()).all()
+    return jsonify([u.to_dict() for u in users])
+
+
+@app.route('/admin/users', methods=['POST'])
+@admin_required
+def create_staff():
+    payload = request.get_json(force=True, silent=True) or {}
+    missing = [f for f in ('name', 'email', 'password') if not payload.get(f)]
+    if missing:
+        return jsonify({'error': f'Missing fields: {", ".join(missing)}'}), 400
+
+    role = payload.get('role', 'clinician')
+    if role not in STAFF_ROLES:
+        return jsonify({'error': f'role must be one of {STAFF_ROLES}'}), 400
+
+    if User.query.filter_by(email=payload['email']).first() is not None:
+        return jsonify({'error': 'An account with that email already exists'}), 409
+
+    user = User(
+        name=payload['name'],
+        email=payload['email'],
+        password_hash=generate_password_hash(payload['password']),
+        role=role,
+    )
+    db.session.add(user)
+    db.session.commit()
+    return jsonify(user.to_dict()), 201
+
+
+@app.route('/admin/users/<int:user_id>', methods=['DELETE'])
+@admin_required
+def delete_staff(user_id):
+    if user_id == g.user.id:
+        return jsonify({'error': "Can't remove your own account"}), 400
+
+    user = db.session.get(User, user_id)
+    if user is None or user.role not in STAFF_ROLES:
+        return jsonify({'error': f'No staff account with id {user_id}'}), 404
+
+    db.session.delete(user)
+    db.session.commit()
+    return '', 204
+
+
+@app.route('/admin/patients/<int:patient_id>/login', methods=['POST'])
+@admin_required
+def create_patient_login(patient_id):
+    patient = db.session.get(Patient, patient_id)
+    if patient is None:
+        return jsonify({'error': f'No patient with id {patient_id}'}), 404
+
+    payload = request.get_json(force=True, silent=True) or {}
+    missing = [f for f in ('email', 'password') if not payload.get(f)]
+    if missing:
+        return jsonify({'error': f'Missing fields: {", ".join(missing)}'}), 400
+
+    if User.query.filter_by(email=payload['email']).first() is not None:
+        return jsonify({'error': 'An account with that email already exists'}), 409
+
+    user = User(
+        name=patient.name,
+        email=payload['email'],
+        password_hash=generate_password_hash(payload['password']),
+        role='patient',
+        patient_id=patient.id,
+    )
+    db.session.add(user)
+    db.session.commit()
+    return jsonify(user.to_dict()), 201
 
 
 if __name__ == '__main__':

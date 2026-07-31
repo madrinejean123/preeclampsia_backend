@@ -16,10 +16,18 @@ class User(db.Model):
     name = db.Column(db.String(120), nullable=False)
     email = db.Column(db.String(190), nullable=False, unique=True)
     password_hash = db.Column(db.String(255), nullable=False)
+    role = db.Column(db.String(20), nullable=False, default="clinician")  # admin | clinician | patient
+    patient_id = db.Column(db.Integer, db.ForeignKey("patients.id"), nullable=True)
     created_at = db.Column(db.DateTime, default=_utcnow, nullable=False)
 
     def to_dict(self):
-        return {"id": self.id, "name": self.name, "email": self.email}
+        return {
+            "id": self.id,
+            "name": self.name,
+            "email": self.email,
+            "role": self.role,
+            "patient_id": self.patient_id,
+        }
 
 
 class Patient(db.Model):
