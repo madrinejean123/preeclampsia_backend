@@ -378,18 +378,6 @@ def stats():
     })
 
 
-@app.route('/debug/db-info', methods=['GET'])
-def debug_db_info():
-    # Temporary: confirms which DB the running process is actually connected to.
-    url = db.engine.url
-    return jsonify({
-        'dialect': url.drivername,
-        'host': url.host,
-        'database': url.database,
-        'user_count': User.query.count(),
-    })
-
-
 # ---- Admin-only ----
 
 @app.route('/admin/users', methods=['GET'])
